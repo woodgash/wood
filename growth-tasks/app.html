@@ -687,32 +687,10 @@ details.hb-more summary{cursor:pointer;font-size:12px;color:var(--accent-deep);f
 <div id="fx" aria-hidden="true"></div>
 <div id="sheet"></div>
 
-<script>
-/* 若要開啟「雲端同步版」：把下面兩個空字串填上你的 Supabase 資料。
-   只做單機版就整段保持空白即可。填法看「設定教學.md」。 */
-window.APP_CONFIG = {
-  SUPABASE_URL: "",
-  SUPABASE_ANON_KEY: "",
-  AUTH_EMAIL: "couple.growth.sync@paigong.app"
-};
-</script>
-<script>
-(function(){
-  var c = window.APP_CONFIG || {};
-  if(c.SUPABASE_URL && c.SUPABASE_ANON_KEY){
-    var s=document.createElement('script');
-    s.src='https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js';
-    s.crossOrigin='anonymous';
-    s.onload=function(){ if(window.__initCloud) window.__initCloud(); };
-    s.onerror=function(){ console.warn('[雲端] 函式庫載入失敗，改用本機模式'); };
-    document.head.appendChild(s);
-  }
-})();
-</script>
 
 <script>
 /* =========================================================================
-   情侶成長任務系統 — 主程式（單一檔案・本機優先・可選 Supabase 雲端同步）
+   成長任務系統 — 主程式（單一檔案・本機優先・自動備份到 Claude 帳號的雲端同步）
    ========================================================================= */
 (function(){
 "use strict";
@@ -1675,8 +1653,7 @@ function addMemo(text,due){
   var row={id:uid(),owner:U(),text:text,due:due||"",done:false,active:true,created_at:nowISO(),updated_at:nowISO()};
   STATE.memos[row.id]=row; markDirty("memos",row);
   closeSheet();
-  commit({fx:"pop",toast:"已新增備忘"});
-  if(row.due) downloadMemoICS(row.id);
+  commit({fx:"pop",toast:row.due?"已新增備忘，打開它可以加到 Google 日曆":"已新增備忘"});
 }
 function saveMemoEdit(id,text,due){
   var m=STATE.memos[id]; if(!m) return;
@@ -1695,33 +1672,12 @@ function deleteMemo(id){
   m.active=false; m.updated_at=nowISO(); markDirty("memos",m);
   closeSheet(); commit({toast:"已刪除備忘"});
 }
-function icsEsc(s){ return String(s||"").replace(/\\/g,"\\\\").replace(/\r?\n/g,"\\n").replace(/,/g,"\\,").replace(/;/g,"\\;"); }
-function downloadMemoICS(id){
-  var m=STATE.memos[id]; if(!m) return;
-  var day=m.due||todayStr();
-  var dt=day.replace(/-/g,"");
-  var dt2=addDays(day,1).replace(/-/g,"");
-  var stamp=nowISO().replace(/[-:]/g,"").split(".")[0]+"Z";
+/* 加到日曆：App 裡不能下載 .ics 檔，改用 Google 日曆的「新增活動」連結（會在新分頁打開）*/
+function gcalURL(m){
+  var day=m.due||todayStr(), d1=day.replace(/-/g,""), d2=addDays(day,1).replace(/-/g,"");
   var title=m.text.length>60?m.text.slice(0,60)+"…":m.text;
-  var who=STATE.profiles[m.owner]?STATE.profiles[m.owner].name:"";
-  var ics=["BEGIN:VCALENDAR","VERSION:2.0","PRODID:-//couple-growth-app//memo//ZH-TW","CALSCALE:GREGORIAN",
-    "BEGIN:VEVENT",
-    "UID:"+m.id+"@couple-growth-app",
-    "DTSTAMP:"+stamp,
-    "DTSTART;VALUE=DATE:"+dt,
-    "DTEND;VALUE=DATE:"+dt2,
-    "SUMMARY:"+icsEsc("💌 "+title),
-    "DESCRIPTION:"+icsEsc(m.text+(who?"\n（"+who+" 寫的備忘）":"")),
-    "END:VEVENT","END:VCALENDAR"].join("\r\n");
-  try{
-    var blob=new Blob([ics],{type:"text/calendar;charset=utf-8"});
-    var url=URL.createObjectURL(blob);
-    var a=document.createElement("a");
-    a.href=url; a.download="備忘-"+dt+".ics";
-    document.body.appendChild(a); a.click();
-    setTimeout(function(){ try{document.body.removeChild(a);}catch(e){} URL.revokeObjectURL(url); },1500);
-    toast("已產生日曆檔，點開檔案就能加入 iPhone 行事曆 📅");
-  }catch(e){ toast("這個瀏覽器不支援直接下載日曆檔"); }
+  return "https://calendar.google.com/calendar/render?action=TEMPLATE&text="+encodeURIComponent("💌 "+title)+
+    "&dates="+d1+"/"+d2+"&details="+encodeURIComponent(m.text+"\n（成長任務 App 的備忘）");
 }
 
 /* ---- 成就 ---- */
@@ -1868,78 +1824,292 @@ function sound(name){
   }catch(e){}
 }
 
-/* ===================== 雲端同步（Supabase，選用）=====================
-   設計：後端只有「一張表」store(coll, id, owner, updated_at, data jsonb)。
-   本機的資料結構完全不變，同步時整包塞進 data 欄位，欄位名稱不會出錯。
+/* ===================== 雲端同步（Claude 內建資料庫）=====================
+   資料自動存到「你自己的 Claude 帳號」：路徑 data/users/<你的 id>/，只有你自己看得到。
+   這台裝置的 localStorage 仍然是主要資料；雲端負責自動備份，以及手機、電腦之間同步。
+   - 依「月份的上半／下半」把資料拆成好幾份文件（每份遠小於 256KB 上限）：
+     core：任務、獎勵、里程碑、基金、兌換、目標類　memos：備忘錄
+     pYYYY-MMa-a：打卡、每日旗標、週／月任務　pYYYY-MMa-l：點數帳本　pYYYY-MMa-h：身體紀錄（不含照片縮圖）
+   - 合併規則沿用原本的設計：帳本、基金、兌換只會新增 → 取聯集；其他資料比 updated_at，新的贏。
    ------------------------------------------------------------------- */
 var COLLS = ["profiles","tasks","checks","ledger","fund","rewards","redemptions","milestones","periodic","memos","kv","health"];
 var APPEND_COLLS = {ledger:1,fund:1,redemptions:1};
 
 var cloud = {
-  on:false, sb:null, ready:false, lastPull:"1970-01-01T00:00:00.000Z", pulling:false, timer:null,
-  flushSoon: debounce(function(){ cloud.flush(); }, 700),
-  status:function(){ return this.on ? (this.ready?"已連線雲端":"連線中…") : "本機模式"; }
-};
-
-window.__initCloud = function(){
-  var c = window.APP_CONFIG||{};
-  if(!c.SUPABASE_URL || !window.supabase) return;
-  try{
-    cloud.sb = window.supabase.createClient(c.SUPABASE_URL, c.SUPABASE_ANON_KEY, {auth:{persistSession:true,autoRefreshToken:true}});
-    cloud.on = true;
-    render();
-    cloud.sb.auth.getSession().then(function(r){
-      if(r && r.data && r.data.session){ cloud.afterAuth(); }
-      else { renderAuthGate(); }
-    });
-  }catch(e){ console.warn("[雲端] 初始化失敗",e); cloud.on=false; render(); }
-};
-cloud.signIn = function(pw){
-  var c=window.APP_CONFIG;
-  return cloud.sb.auth.signInWithPassword({email:c.AUTH_EMAIL,password:pw}).then(function(r){
-    if(r.error) throw r.error;
-    closeSheet(); cloud.afterAuth();
-  });
-};
-cloud.afterAuth = function(){
-  cloud.ready=false; render();
-  cloud.pull(true).then(function(){
-    cloud.seedIfEmpty();
-    cloud.ready=true;
-    ensurePeriodic(); saveNow(); render();
-    cloud.subscribe();
-    if(!cloud.timer) cloud.timer=setInterval(function(){ if(!document.hidden) cloud.pull(false); }, 12000);
-    document.addEventListener("visibilitychange",function(){ if(!document.hidden) cloud.pull(false); });
-  })["catch"](function(e){ console.warn("[雲端] 首次同步失敗",e); cloud.ready=true; render(); });
-};
-
-cloud.pull = function(full){
-  if(!cloud.on || !cloud.sb || cloud.pulling) return Promise.resolve();
-  cloud.pulling=true;
-  var since = full ? "1970-01-01T00:00:00.000Z" : cloud.lastPull;
-  var st = {maxSeen:since, changed:false};
-  function page(offset){
-    return cloud.sb.from("store").select("*")
-      .gt("updated_at", since)
-      .order("updated_at",{ascending:true}).order("id",{ascending:true})
-      .range(offset, offset+999)
-      .then(function(r){
-        if(r.error){ console.warn("[雲端] 讀取失敗",r.error.message); return; }
-        var data=r.data||[];
-        data.forEach(function(row){
-          if(row.updated_at && row.updated_at>st.maxSeen) st.maxSeen=row.updated_at;
-          if(mergeStoreRow(row)) st.changed=true;
-        });
-        if(data.length===1000) return page(offset+1000);
-      });
+  on:false, ready:false, tried:false, db:null, base:"", unsub:null,
+  flushing:false, again:false, want:{}, remote:{}, err:"", lastSync:null, firstEmpty:null, restored:false, wiping:false, loadTimer:null,
+  flushSoon: debounce(function(){ cloud.flush(); }, 2500),
+  status:function(){
+    if(STATE && STATE.settings && STATE.settings.cloud===false) return "已關閉雲端同步";
+    if(!this.on) return this.tried ? "這裡無法使用雲端，資料只存在這台裝置" : "連線中…";
+    if(this.err) return "雲端同步暫停："+this.err;
+    return this.ready ? "已開啟雲端同步" : "連線中…";
   }
-  return page(0).then(function(){
-    // 回退 1 毫秒當作重疊窗，避免同一批次相同時間戳的資料被跳過
-    var t=Date.parse(st.maxSeen); cloud.lastPull = isNaN(t)?st.maxSeen:new Date(t-1).toISOString();
-    cloud.pulling=false;
-    if(st.changed){ ensurePeriodic(); saveNow(); if(!$(".sheet-bg")) render(); }
-  })["catch"](function(e){ cloud.pulling=false; console.warn("[雲端] pull",e); });
 };
+
+function cloudInit(){
+  if(cloud.on || (STATE.settings && STATE.settings.cloud===false)){ cloud.tried=true; return; }
+  var c=window.claude;
+  if(!c || typeof c.use!=="function"){ cloud.tried=true; return; }
+  Promise.all([c.use("db"), c.use("user")]).then(function(r){
+    var db=r[0], user=r[1];
+    if(!db || !user || typeof user.id!=="function") return null;
+    return user.id().then(function(id){
+      if(!id || STATE.settings.cloud===false) return;
+      cloud.db=db; cloud.base="data/users/"+id; cloud.on=true; cloud.err="";
+      cloudSubscribe();
+    });
+  }).then(function(){ cloud.tried=true; settingsRefresh(); },function(){ cloud.tried=true; settingsRefresh(); });
+}
+function cloudStop(){
+  if(cloud.unsub) try{ cloud.unsub(); }catch(e){}
+  clearTimeout(cloud.loadTimer);
+  cloud.unsub=null; cloud.on=false; cloud.ready=false; cloud.remote={}; cloud.want={};
+}
+function settingsRefresh(){ if(sheetIs("settings")) openSettings(); }
+
+/* ---- 資料怎麼分份 ---- */
+function isDateStr(x){ return /^\d{4}-\d{2}-\d{2}$/.test(x||""); }
+function halfKey(d){ return "p"+d.slice(0,7)+((+d.slice(8,10))<=15?"a":"b"); }
+function weekMonday(key){
+  var m=/^(\d{4})-W(\d{2})$/.exec(key||""); if(!m) return null;
+  var y=+m[1], w=+m[2], jan4=new Date(y,0,4), dow=(jan4.getDay()+6)%7;
+  return dateStr(new Date(y,0,4-dow+(w-1)*7));
+}
+function chunkOf(coll,d){
+  if(!d) return null;
+  switch(coll){
+    case "checks": return isDateStr(d.date) ? halfKey(d.date)+"-a" : "core";
+    case "ledger": return isDateStr(d.date) ? halfKey(d.date)+"-l" : "core";
+    case "periodic":
+      var pk=String(d.period_key||"");
+      if(/^\d{4}-\d{2}$/.test(pk)) return halfKey(pk+"-01")+"-a";
+      var wm=weekMonday(pk); return wm ? halfKey(wm)+"-a" : "core";
+    case "kv":
+      var kd=String(d.k||"").split("|")[2];
+      return isDateStr(kd) ? halfKey(kd)+"-a" : "core";
+    case "health":
+      return (String(d.id||"").indexOf("day|")===0 && isDateStr(d.date)) ? halfKey(d.date)+"-h" : "core";
+    case "memos": return "memos";
+    default: return "core";
+  }
+}
+function rowKey(coll,d){ return coll==="kv" ? d.k : d.id; }
+function chunkBody(k){
+  var rows={}, n=0;
+  COLLS.forEach(function(coll){
+    collRows(coll).forEach(function(d){
+      if(!d || chunkOf(coll,d)!==k) return;
+      if(coll==="health" && d.photos){ d=JSON.parse(JSON.stringify(d)); delete d.photos; }   // 縮圖只留在這台裝置
+      (rows[coll]=rows[coll]||[]).push(d); n++;
+    });
+  });
+  return {v:2, at:nowISO(), n:n, rows:rows};
+}
+/* 一次把全部資料分好份（資料多的時候比一份一份掃快很多）*/
+function allChunkBodies(){
+  var out={core:{v:2,at:"",n:0,rows:{}}};
+  COLLS.forEach(function(coll){
+    collRows(coll).forEach(function(d){
+      var k=chunkOf(coll,d); if(!k) return;
+      if(coll==="health" && d.photos){ d=JSON.parse(JSON.stringify(d)); delete d.photos; }
+      var b=out[k]||(out[k]={v:2,at:"",n:0,rows:{}});
+      (b.rows[coll]=b.rows[coll]||[]).push(d); b.n++;
+    });
+  });
+  return out;
+}
+function localChunkKeys(){ return Object.keys(allChunkBodies()); }
+/* 本機有、雲端缺（或本機比較新）的資料 → 要寫回雲端 */
+function localAhead(k,lb){
+  lb=lb||chunkBody(k);
+  var rb=cloud.remote[k];
+  if(!rb || !rb.rows) return lb.n>0;
+  var colls=Object.keys(lb.rows);
+  for(var i=0;i<colls.length;i++){
+    var coll=colls[i], rmap={};
+    (rb.rows[coll]||[]).forEach(function(r){ if(r && rowKey(coll,r)) rmap[rowKey(coll,r)]=r; });
+    var arr=lb.rows[coll];
+    for(var j=0;j<arr.length;j++){
+      var r=rmap[rowKey(coll,arr[j])];
+      if(!r) return true;
+      if(!APPEND_COLLS[coll] && (arr[j].updated_at||"")>(r.updated_at||"")) return true;
+    }
+  }
+  return false;
+}
+
+/* ---- 合併雲端資料進來 ---- */
+function mergeRow(coll,d){
+  if(!d || typeof d!=="object" || COLLS.indexOf(coll)<0) return false;
+  var key=rowKey(coll,d); if(!key) return false;
+  if(coll==="health"){
+    var cur=STATE.health[key];
+    if(cur && (cur.updated_at||"")>=(d.updated_at||"")) return false;
+    if(cur && cur.photos && !d.photos) d.photos=cur.photos;
+    STATE.health[key]=d; clearCache(); return true;
+  }
+  return mergeStoreRow({coll:coll,data:d});
+}
+function mergeChunk(body){
+  var ch=false;
+  Object.keys((body&&body.rows)||{}).forEach(function(coll){
+    var arr=body.rows[coll]; if(!Array.isArray(arr)) return;
+    arr.forEach(function(r){ if(mergeRow(coll, JSON.parse(JSON.stringify(r)))) ch=true; });   // 雲端給的物件是凍結的，先複製一份
+  });
+  return ch;
+}
+/* 這台裝置還沒有任何紀錄（新手機、清過瀏覽器資料）*/
+function isPristine(){
+  return !STATE.ledger.length && !Object.keys(STATE.checks).length && !STATE.fund.length && !STATE.redemptions.length &&
+    !Object.keys(STATE.health).some(function(k){ return k.indexOf("day|")===0; });
+}
+function restoreFromDocs(docs,msg){
+  var old=STATE, def=freshState();
+  STATE={v:1,activeUser:old.activeUser,profiles:{},tasks:[],checks:{},ledger:[],fund:[],rewards:[],redemptions:[],
+    milestones:{},periodic:{},memos:{},kv:{},health:{},settings:old.settings};
+  clearCache();
+  docs.forEach(function(doc){ var b=doc.data(); if(b && b.rows) mergeChunk(b); });
+  // 雲端沒有的部分（理論上不會發生）用初始資料補上
+  ["laotou","fangzi"].forEach(function(u){ if(!STATE.profiles[u]) STATE.profiles[u]=def.profiles[u]; });
+  if(!STATE.tasks.length) STATE.tasks=def.tasks;
+  if(!STATE.rewards.length) STATE.rewards=def.rewards;
+  if(!Object.keys(STATE.milestones).length) STATE.milestones=def.milestones;
+  dirty={}; cloud.want={};
+  migrate();
+  if(sheetIs("welcome")) closeSheet();
+  toast(msg||"已從雲端還原你的資料 ☁️");
+}
+function newEpoch(){ return nowISO()+"-"+uid(); }
+
+function cloudSubscribe(){
+  if(cloud.unsub || !cloud.db) return;
+  cloud.ready=false;
+  clearTimeout(cloud.loadTimer);
+  cloud.loadTimer=setTimeout(function(){ if(!cloud.ready){ cloud.err="暫時連不上，資料先存在這台裝置"; settingsRefresh(); } },10000);
+  try{
+    cloud.unsub=cloud.db.collection(cloud.base).onSnapshot(function(qs){
+      if(cloud.wiping) return;
+      var definitive=!(qs.metadata && qs.metadata.fromCache), changed=false, touched={}, replaced=false;
+      if(definitive && !cloud.ready && STATE.settings.cloudReplace){
+        // 離線時做過「還原備份」或「重設」→ 用這台的資料覆蓋雲端
+        delete STATE.settings.cloudReplace; saveNow();
+        clearTimeout(cloud.loadTimer); cloud.ready=true; cloud.err="";
+        qs.docs.forEach(function(d){ var b=d.data(); if(b && b.rows) cloud.remote[d.id]=b; });
+        pushWholeState(); settingsRefresh(); return;
+      }
+      var meta=null; qs.docs.forEach(function(d){ if(d.id==="meta"){ var b=d.data(); if(b && b.epoch) meta=b; } });
+      var localEp=STATE.settings.cloudEpoch||null, dataDocs=qs.docs.filter(function(d){ return d.id!=="meta"; });
+      if(definitive && meta && localEp && meta.epoch!==localEp){
+        // 另一台裝置重設或還原了雲端 → 這台直接換成雲端的最新版本
+        restoreFromDocs(dataDocs,"雲端資料在另一台裝置更新過，這台已換成最新的 ☁️");
+        STATE.settings.cloudEpoch=meta.epoch; replaced=true; changed=true;
+      } else if(definitive && !cloud.ready && !cloud.restored && dataDocs.length && isPristine()){
+        restoreFromDocs(dataDocs); cloud.restored=true; replaced=true; changed=true;
+        if(meta) STATE.settings.cloudEpoch=meta.epoch;
+      }
+      if(definitive && meta && !STATE.settings.cloudEpoch){ STATE.settings.cloudEpoch=meta.epoch; changed=true; }
+      qs.docChanges().forEach(function(ch){
+        var id=ch.doc.id;
+        if(id==="meta") return;
+        if(ch.type==="removed"){ delete cloud.remote[id]; return; }
+        var body=ch.doc.data(); if(!body || !body.rows) return;
+        cloud.remote[id]=body; touched[id]=1;
+        if(replaced || (ch.doc.metadata && ch.doc.metadata.hasPendingWrites)) return;
+        if(mergeChunk(body)) changed=true;
+      });
+      if(definitive){
+        clearTimeout(cloud.loadTimer);
+        var firstTime=!cloud.ready;
+        if(firstTime){ cloud.ready=true; cloud.err=""; cloud.firstEmpty=!dataDocs.length; }
+        if(!meta){ if(!STATE.settings.cloudEpoch){ STATE.settings.cloudEpoch=newEpoch(); saveNow(); } cloud.wantMeta=true; }
+        cloud.lastSync=nowISO();
+        var bodies=allChunkBodies();
+        (firstTime ? Object.keys(bodies) : Object.keys(touched)).forEach(function(k){ if(localAhead(k,bodies[k]||{n:0,rows:{}})) cloud.want[k]=1; });
+        if(Object.keys(cloud.want).length) cloud.flushSoon();
+        settingsRefresh();
+      }
+      if(changed){
+        clearCache(); migrate(); ensureHealthTasks(); ensurePeriodic(); saveNow();
+        if(!$(".sheet-bg")) render();
+      }
+    },function(e){
+      cloud.unsub=null; cloud.ready=false;
+      cloud.err=(e && e.code==="revoked") ? "這個畫面不能再使用雲端" : "連線中斷，重新開啟 App 會再連上";
+      settingsRefresh();
+    });
+  }catch(e){ cloud.err="無法連上雲端"; cloud.on=false; }
+}
+
+cloud.flush = function(){
+  if(!cloud.on || !cloud.ready || cloud.wiping) return;
+  if(cloud.flushing){ cloud.again=true; return; }
+  var pending=dirty; dirty={};
+  var keys=cloud.want; cloud.want={};
+  Object.keys(pending).forEach(function(coll){
+    Object.keys(pending[coll]).forEach(function(idk){ var k=chunkOf(coll,pending[coll][idk]); if(k) keys[k]=1; });
+  });
+  if(cloud.wantMeta){ cloud.wantMeta=false; keys.meta=1; }
+  var list=Object.keys(keys).sort(function(a,b){ return a==="meta"?-1:(b==="meta"?1:0); }); if(!list.length) return;
+  cloud.flushing=true;
+  var i=0, wrote=0, pre=list.length>3?allChunkBodies():null;
+  (function next(){
+    if(i>=list.length){
+      cloud.flushing=false; cloud.lastSync=nowISO();
+      try{ localStorage.setItem(LS_KEY+":sync",cloud.lastSync); }catch(e){}
+      if(wrote && cloud.firstEmpty){ cloud.firstEmpty=false; toast("已把你的資料備份到雲端 ☁️"); }
+      settingsRefresh();
+      if(cloud.again){ cloud.again=false; cloud.flush(); }
+      return;
+    }
+    var k=list[i++];
+    if(k==="meta"){
+      cloud.db.doc(cloud.base+"/meta").set({v:2,epoch:STATE.settings.cloudEpoch||newEpoch(),at:nowISO()}).then(next,function(){ cloud.wantMeta=true; next(); });
+      return;
+    }
+    var body=pre?(pre[k]||{v:2,n:0,rows:{}}):chunkBody(k), rb=cloud.remote[k];
+    body.at=nowISO();
+    if(rb && rb.rows && JSON.stringify(rb.rows)===JSON.stringify(body.rows)){ next(); return; }   // 沒有變就不寫
+    if(!body.n && !rb){ next(); return; }
+    if(JSON.stringify(body).length>250000){ cloud.err="有一份資料太大，暫時無法同步"; next(); return; }
+    cloud.db.doc(cloud.base+"/"+k).set(body).then(function(){ wrote++; cloud.remote[k]=body; next(); },function(e){
+      for(var j=i-1;j<list.length;j++) cloud.want[list[j]]=1;
+      cloud.flushing=false;
+      var code=e && e.code;
+      cloud.err = code==="quota_exceeded" ? "雲端空間滿了" : (code==="invalid_argument" ? "資料格式有問題" : "暫時寫不進去，稍後會再試");
+      settingsRefresh();
+      if(code!=="quota_exceeded" && code!=="invalid_argument" && code!=="revoked") setTimeout(function(){ cloud.flush(); },20000);
+    });
+  })();
+};
+/* 清掉雲端上的全部資料（重設、匯入備份時用）*/
+function cloudWipe(){
+  if(!cloud.on || !cloud.db) return Promise.resolve();
+  cloud.wiping=true;
+  return cloud.db.collection(cloud.base).get().then(function(qs){
+    var ids=qs.docs.map(function(d){ return d.id; }), i=0;
+    return new Promise(function(res){
+      (function next(){
+        if(i>=ids.length) return res();
+        cloud.db.doc(cloud.base+"/"+ids[i++]).delete().then(next,next);
+      })();
+    });
+  }).then(function(){ cloud.wiping=false; cloud.remote={}; },function(){ cloud.wiping=false; });
+}
+/* 用這台裝置的資料覆蓋雲端（匯入備份、重設之後）*/
+function pushWholeState(){
+  if(!cloud.on) return;
+  cloud.restored=true;
+  var ep=newEpoch();
+  STATE.settings.cloudEpoch=ep; saveNow();
+  cloudWipe().then(function(){
+    return cloud.db.doc(cloud.base+"/meta").set({v:2,epoch:ep,at:nowISO()}).then(null,function(){ cloud.wantMeta=true; });
+  }).then(function(){
+    localChunkKeys().forEach(function(k){ cloud.want[k]=1; });
+    cloud.flush();
+  });
+}
+document.addEventListener("visibilitychange",function(){ if(document.hidden && cloud.on) cloud.flush(); });
 
 function mergeStoreRow(row){
   var coll=row.coll, d=row.data;
@@ -1965,7 +2135,7 @@ function mergeStoreRow(row){
     if(p && (p.updated_at||"")>=(d.updated_at||"")) return false;
     STATE.profiles[d.id]=d; return true;
   }
-  // checks / milestones / periodic / kv  → 物件，key = id 或 k
+  // checks / milestones / periodic / memos / kv / health → 物件，key = id 或 k
   var key = (coll==="kv") ? d.k : d.id;
   var cur = STATE[coll][key];
   if(cur && (cur.updated_at||"")>=(d.updated_at||"")) return false;
@@ -1975,64 +2145,10 @@ function mergeStoreRow(row){
 
 function collRows(coll){
   var v=STATE[coll];
+  if(!v) return [];
   if(coll==="profiles") return [STATE.profiles.laotou, STATE.profiles.fangzi];
   if(coll==="tasks"||coll==="rewards"||coll==="ledger"||coll==="fund"||coll==="redemptions") return v.slice();
   return Object.keys(v).map(function(k){ return v[k]; });
-}
-function storeRow(coll,d){
-  var ts = d.updated_at || d.created_at || nowISO();
-  return { coll:coll, id:(coll==="kv"?d.k:d.id), owner:(d.owner||null), updated_at:ts, data:d };
-}
-
-cloud.flush = function(){
-  if(!cloud.on || !cloud.sb || !cloud.ready) return;
-  var pending = dirty; dirty = {};
-  var rows=[];
-  Object.keys(pending).forEach(function(coll){
-    Object.keys(pending[coll]).forEach(function(idk){
-      rows.push(storeRow(coll, pending[coll][idk]));
-    });
-  });
-  if(!rows.length) return;
-  cloud.sb.from("store").upsert(rows,{onConflict:"coll,id"}).then(function(r){
-    if(r.error){
-      console.warn("[雲端] 寫入失敗",r.error.message);
-      Object.keys(pending).forEach(function(coll){
-        if(!dirty[coll]) dirty[coll]={};
-        Object.keys(pending[coll]).forEach(function(idk){ dirty[coll][idk]=pending[coll][idk]; });
-      });
-    } else {
-      try{ localStorage.setItem(LS_KEY+":sync", nowISO()); }catch(e){}
-    }
-  })["catch"](function(e){ console.warn(e); });
-};
-
-cloud.seedIfEmpty = function(){
-  cloud.sb.from("store").select("id").eq("coll","profiles").limit(1).then(function(r){
-    if(r.error) return;
-    if((r.data||[]).length===0){ pushWholeState(); toast("已把初始資料上傳雲端"); }
-  });
-};
-function pushWholeState(){
-  var rows=[];
-  COLLS.forEach(function(coll){
-    collRows(coll).forEach(function(d){ if(d) rows.push(storeRow(coll,d)); });
-  });
-  // 分批，每批 200 筆
-  for(var i=0;i<rows.length;i+=200){
-    (function(batch){
-      cloud.sb.from("store").upsert(batch,{onConflict:"coll,id"}).then(function(r){
-        if(r.error) console.warn("[雲端] 初始化",r.error.message);
-      });
-    })(rows.slice(i,i+200));
-  }
-}
-cloud.subscribe = function(){
-  try{
-    cloud.sb.channel("store-changes")
-      .on("postgres_changes",{event:"*",schema:"public",table:"store"},function(){ cloud.pull(false); })
-      .subscribe();
-  }catch(e){ console.warn("[雲端] 即時訂閱失敗（不影響，會每 12 秒自動同步）",e); }
 }
 
 /* ===================== 畫面 ===================== */
@@ -2260,7 +2376,7 @@ function memoSheet(id){
       (id?'<button class="btn btn--block" style="color:var(--danger)" data-act="memo-del" data-id="'+id+'">刪除</button>':'')+
       '<button class="btn btn--primary btn--block" data-act="memo-save" data-id="'+(id||"")+'">儲存</button>'+
     '</div>'+
-    (id && m.due ? '<button class="btn btn--ghost btn--block" style="margin-top:8px" data-act="memo-ics" data-id="'+id+'">📅 加到 iPhone 日曆</button>' : '')
+    (id && m.due ? '<a class="btn btn--ghost btn--block" style="margin-top:8px;text-decoration:none" href="'+esc(gcalURL(m))+'" target="_blank" rel="noopener">📅 加到 Google 日曆</a>' : '')
   );
 }
 
@@ -2674,8 +2790,8 @@ function catBars(u){
 /* ===================== 設定 ===================== */
 function openSettings(){
   var s=STATE.settings;
-  var syncAt=null; try{ syncAt=localStorage.getItem(LS_KEY+":sync"); }catch(e){}
-  openSheet(
+  var syncAt=cloud.lastSync; if(!syncAt){ try{ syncAt=localStorage.getItem(LS_KEY+":sync"); }catch(e){} }
+  sheetSet("settings",
     '<div class="sheet-h">設定 ・ せってい</div>'+
     '<div class="hr-lbl">使用者</div>'+
     '<div class="stack" style="gap:8px">'+
@@ -2702,20 +2818,20 @@ function openSettings(){
     '<label class="row between" style="padding:4px 0"><span>完成任務的小音效</span>'+
       '<button class="btn btn--sm '+(s.sound?"btn--primary":"")+'" data-act="set-sound">'+(s.sound?"開":"關")+'</button></label>'+
 
-    '<div class="hr-lbl">資料</div>'+
-    '<div class="note-box">目前狀態：<b>'+cloud.status()+'</b>'+
-      (cloud.on && syncAt ? '<br><span class="tiny">最後同步：'+new Date(syncAt).toLocaleString("zh-TW")+'</span>' : '')+
-      (!cloud.on? '<br><span class="tiny">單機模式：資料存在這支手機的瀏覽器裡。用下面的「備份碼」可以搬到另一支手機。</span>':'')+
-    '</div>'+
+    '<div class="hr-lbl">資料與備份</div>'+
+    '<div class="note-box" style="line-height:1.7">'+cloudNoteHTML(syncAt)+'</div>'+
+    (s.cloud===false
+      ? '<button class="btn btn--sm btn--block" style="margin-top:9px" data-act="cloud-on">開啟雲端同步</button>'
+      : (cloud.on ? '<button class="btn btn--ghost btn--sm btn--block" style="margin-top:9px" data-act="cloud-off">關閉雲端同步</button>' : ''))+
     '<div class="row" style="gap:8px;margin-top:9px">'+
-      '<button class="btn btn--sm btn--block" data-act="export">匯出備份碼</button>'+
-      '<button class="btn btn--sm btn--block" data-act="import-open">匯入備份碼</button>'+
+      '<button class="btn btn--sm btn--block" data-act="export">下載／複製備份</button>'+
+      '<button class="btn btn--sm btn--block" data-act="import-open">從備份還原</button>'+
     '</div>'+
     (cloud.on ? '' : '<button class="btn btn--ghost btn--sm btn--block" style="margin-top:9px" data-act="demo-load">載入示範資料（會覆蓋現有資料）</button>')+
     '<button class="btn btn--ghost btn--sm btn--block" style="margin-top:9px;color:var(--danger)" data-act="reset">清除全部資料，重新開始</button>'+
 
     '<div class="hr-lbl">關於</div>'+
-    '<div class="tiny">成長任務系統 ・ v2 ・ 米白和風版<br>每日任務 → 累積點數 → 兌換獎勵。v2 加入「からだ」身體紀錄：拍照讓 Claude 算熱量、睡眠與體重趨勢，達標會自動完成任務。</div>'+
+    '<div class="tiny">成長任務系統 ・ v2.1 ・ 米白和風版<br>每日任務 → 累積點數 → 兌換獎勵。v2 加入「からだ」身體紀錄（拍照讓 Claude 算熱量、睡眠與體重趨勢，達標自動完成任務）；v2.1 加入雲端同步與備份檔。</div>'+
     '<button class="btn btn--primary btn--block" style="margin-top:14px" data-act="sheet-bg">關閉</button>'
   );
 }
@@ -2728,37 +2844,98 @@ function profRow(u){
   '</div>';
 }
 
+function cloudNoteHTML(syncAt){
+  var t=syncAt?new Date(syncAt):null, when=(t && !isNaN(t))?(t.getMonth()+1)+"/"+t.getDate()+" "+pad(t.getHours())+":"+pad(t.getMinutes()):"";
+  if(STATE.settings.cloud===false) return '<b>雲端同步已關閉</b>：資料只存在這台裝置的瀏覽器裡，記得定期下載備份檔。';
+  if(cloud.on && cloud.ready && !cloud.err) return '☁️ <b>已開啟雲端同步</b>：資料會自動備份到你的 Claude 帳號（只有你看得到）。換手機、清掉瀏覽器資料都找得回來，手機和電腦也會同步。'+
+    (when?'<br><span class="tiny">最後同步：'+when+'</span>':'');
+  if(cloud.on) return '☁️ <b>'+esc(cloud.status())+'</b>';
+  if(!cloud.tried) return '☁️ 連線雲端中…';
+  return '<b>這裡無法使用雲端同步</b>：資料只存在這台裝置的瀏覽器裡。在 Claude App 或 claude.ai 登入後開啟，才會自動備份。也可以下載備份檔自己保存。';
+}
+var DL={p:null};
+function dlInit(){
+  if(DL.p) return DL.p;
+  var c=window.claude;
+  DL.p=(c && typeof c.use==="function") ? Promise.resolve().then(function(){ return c.use("downloads"); }).then(null,function(){ return null; }) : Promise.resolve(null);
+  return DL.p;
+}
 function openExport(){
   var code = btoa(unescape(encodeURIComponent(JSON.stringify(STATE))));
-  openSheet(
-    '<div class="sheet-h">備份碼</div>'+
-    '<div class="sub">複製下面整段文字，用 LINE 傳給另一半，請 TA 在「匯入備份碼」貼上。也可以自己留一份當備份。</div>'+
-    '<textarea readonly style="width:100%;height:140px;margin-top:10px;font-size:11px;font-family:monospace;padding:10px;border-radius:11px;border:1px solid var(--line-2);background:var(--card);color:var(--ink)">'+code+'</textarea>'+
-    '<button class="btn btn--primary btn--block" style="margin-top:10px" data-act="copy-code">複製</button>'
+  sheetSet("export",
+    '<div class="sheet-h">下載／複製備份</div>'+
+    '<div class="sub">下載一個備份檔（.json）存在手機或雲端硬碟。需要時到「從備份還原」選這個檔案，就能找回全部資料。</div>'+
+    '<button class="btn btn--primary btn--block" style="margin-top:12px" data-act="export-file">⬇️ 下載備份檔</button>'+
+    '<div class="hr-lbl" style="margin-top:14px">或複製備份碼</div>'+
+    '<div class="sub">整段複製起來，貼到 LINE 記事本或備忘錄保存。</div>'+
+    '<textarea readonly aria-label="備份碼" style="width:100%;height:110px;margin-top:10px;font-size:11px;font-family:monospace;padding:10px;border-radius:11px;border:1px solid var(--line-2);background:var(--card);color:var(--ink)">'+code+'</textarea>'+
+    '<button class="btn btn--block" style="margin-top:10px" data-act="copy-code">複製備份碼</button>'
   );
 }
+function exportFile(){
+  dlInit().then(function(dl){
+    if(!dl){ toast("這裡不能下載檔案，請改用「複製備份碼」"); return; }
+    dl.save({filename:"成長任務備份-"+todayStr()+".json",data:JSON.stringify(STATE)}).then(function(){
+      toast("已下載備份檔 ✓");
+    },function(e){
+      var c=e && e.code;
+      if(c==="declined") return;
+      toast(c==="host_unavailable" ? "這個 App 不能存檔，請在瀏覽器或電腦上開啟後再下載" : (c==="rate_limited" ? "等一下再試" : "下載沒有成功，可以改用「複製備份碼」"));
+    });
+  });
+}
 function openImport(){
-  openSheet(
-    '<div class="sheet-h">匯入備份碼</div>'+
-    '<div class="note-box" style="color:var(--danger)">注意：匯入會<b>覆蓋</b>這支手機目前的資料。</div>'+
-    '<textarea id="impcode" placeholder="在這裡貼上備份碼…" style="width:100%;height:140px;margin-top:10px;font-size:11px;font-family:monospace;padding:10px;border-radius:11px;border:1px solid var(--line-2);background:var(--card);color:var(--ink)"></textarea>'+
-    '<button class="btn btn--primary btn--block" style="margin-top:10px" data-act="import-confirm">確認匯入</button>'
+  sheetSet("import",
+    '<div class="sheet-h">從備份還原</div>'+
+    '<div class="note-box" style="color:var(--danger)">注意：還原會<b>覆蓋</b>目前的資料'+(cloud.on?'，雲端上的資料也會一起換成這份備份':'')+'。</div>'+
+    '<button class="btn btn--primary btn--block" style="margin-top:12px" data-act="import-file">📂 選擇備份檔（.json）</button>'+
+    '<div class="hr-lbl" style="margin-top:14px">或貼上備份碼</div>'+
+    '<textarea id="impcode" aria-label="備份碼" placeholder="在這裡貼上備份碼…" style="width:100%;height:110px;margin-top:6px;font-size:11px;font-family:monospace;padding:10px;border-radius:11px;border:1px solid var(--line-2);background:var(--card);color:var(--ink)"></textarea>'+
+    '<button class="btn btn--block" style="margin-top:10px" data-act="import-confirm">用備份碼還原</button>'
   );
+}
+function parseBackup(v){
+  v=String(v||"").trim();
+  var obj = v.charAt(0)==="{" ? JSON.parse(v) : JSON.parse(decodeURIComponent(escape(atob(v))));
+  if(!obj || typeof obj!=="object" || !obj.profiles || !Array.isArray(obj.tasks)) throw new Error("格式不對");
+  return obj;
+}
+function applyImport(obj){
+  var cloudPref=STATE.settings && STATE.settings.cloud;
+  STATE=obj; migrate();
+  if(cloudPref===false) STATE.settings.cloud=false;
+  delete STATE.settings.cloudEpoch;
+  clearCache(); ensureHealthTasks(); ensurePeriodic(); saveNow();
+  if(cloud.on && cloud.ready) pushWholeState();
+  else if(STATE.settings.cloud!==false){ STATE.settings.cloudReplace=true; saveNow(); }   // 下次連上雲端時，用這份覆蓋雲端
+  closeSheet(); render(); toast("已還原備份 ✓");
 }
 function doImport(){
   var v=($("#impcode")||{}).value||"";
-  try{
-    var obj=JSON.parse(decodeURIComponent(escape(atob(v.trim()))));
-    if(!obj || !obj.profiles) throw new Error("格式不對");
-    STATE=obj; migrate(); ensureHealthTasks(); saveNow();
-    if(cloud.on && cloud.ready) pushWholeState();
-    closeSheet(); render(); toast("匯入完成");
-  }catch(e){ toast("備份碼無法辨識，請確認有整段複製"); }
+  try{ applyImport(parseBackup(v)); }catch(e){ toast("備份碼無法辨識，請確認有整段複製"); }
+}
+function importFile(){
+  var inp=$("#bk-file");
+  if(!inp){
+    inp=document.createElement("input"); inp.type="file"; inp.accept=".json,application/json,text/plain"; inp.id="bk-file"; inp.tabIndex=-1;
+    inp.setAttribute("aria-hidden","true");
+    inp.style.cssText="position:fixed;left:-1000px;top:0;width:1px;height:1px;opacity:0";
+    document.body.appendChild(inp);
+    inp.addEventListener("change",function(){
+      var f=inp.files && inp.files[0]; inp.value="";
+      if(!f) return;
+      var rd=new FileReader();
+      rd.onload=function(){ try{ applyImport(parseBackup(rd.result)); }catch(e){ toast("這個檔案不是成長任務的備份檔"); } };
+      rd.onerror=function(){ toast("讀不到這個檔案"); };
+      rd.readAsText(f);
+    });
+  }
+  inp.click();
 }
 function doReset(){
   openSheet(
     '<div class="sheet-h">確定要清除全部資料？</div>'+
-    '<div class="sub">這支手機上的所有任務、點數、紀錄都會刪除，回到初始狀態。'+(cloud.on?'（雲端資料不會被這個動作清除）':'')+'</div>'+
+    '<div class="sub">這台裝置上的所有任務、點數、紀錄都會刪除，回到初始狀態。'+(cloud.on?'雲端上的備份也會一起清掉。':'')+'建議先下載一份備份檔。</div>'+
     '<div class="row" style="gap:8px;margin-top:14px">'+
       '<button class="btn btn--block" data-act="sheet-bg">取消</button>'+
       '<button class="btn btn--block" style="background:var(--danger);color:#fff" data-act="reset-confirm">清除</button>'+
@@ -2965,29 +3142,6 @@ function avatarPick(u){
 /* ===================== 每日一句：換一句 ===================== */
 var jpOverride=null;
 
-/* ===================== 雲端登入畫面 ===================== */
-function renderAuthGate(){
-  openSheet(
-    '<div class="sheet-h">輸入共用密碼</div>'+
-    '<div class="sub">這是你和另一半共用的密碼，兩支手機都輸入同一組就會同步。只要輸入一次，之後會自動記住。</div>'+
-    '<div class="field" style="margin-top:14px"><label>共用密碼</label>'+
-      '<input id="auth-pw" type="password" autocomplete="current-password" placeholder="請輸入共用密碼"></div>'+
-    '<div id="auth-err" class="tiny" style="color:var(--danger);min-height:16px"></div>'+
-    '<button class="btn btn--primary btn--block" style="margin-top:6px" data-act="auth-go">進入</button>'+
-    '<button class="btn btn--ghost btn--block" style="margin-top:8px" data-act="auth-skip">先用單機模式（不同步）</button>'+
-    '<div class="tiny" style="margin-top:10px;color:var(--ink-3)">忘記密碼？請看「設定教學.md」到 Supabase 後台重設。</div>'
-  );
-  var bg=$(".sheet-bg"); if(bg) bg.removeAttribute("data-act"); // 不可點外面關閉
-}
-function doAuth(){
-  var pw=($("#auth-pw")||{}).value||"";
-  var err=$("#auth-err"); if(err) err.textContent="登入中…";
-  cloud.signIn(pw).catch(function(e){
-    if(err) err.textContent="密碼不對，或網路有問題。再試一次。";
-    console.warn(e);
-  });
-}
-
 /* ===================== 事件 ===================== */
 function collectTask(id,u){
   var kindBtn=$("#t-kind .on");
@@ -3140,13 +3294,25 @@ document.addEventListener("click",function(e){
       toast("已更新名稱"); break;
 
     case "export": openExport(); break;
+    case "export-file": exportFile(); break;
+    case "import-file": importFile(); break;
+    case "cloud-off": STATE.settings.cloud=false; saveNow(); cloudStop(); cloud.tried=true; openSettings(); toast("已關閉雲端同步（雲端上的備份還在）"); break;
+    case "cloud-on": STATE.settings.cloud=true; saveNow(); cloud.tried=false; openSettings(); cloudInit(); break;
     case "copy-code":
       var ta=$(".sheet-panel textarea"); if(ta){ ta.select(); try{ document.execCommand("copy"); }catch(e){}
         if(navigator.clipboard) navigator.clipboard.writeText(ta.value).catch(function(){}); toast("已複製"); } break;
     case "import-open": openImport(); break;
     case "import-confirm": doImport(); break;
     case "reset": doReset(); break;
-    case "reset-confirm": try{ localStorage.removeItem(LS_KEY); }catch(e){} STATE=freshState(); clearCache(); ensureHealthTasks(); saveNow(); closeSheet(); TAB="today"; render(); toast("已重設"); break;
+    case "reset-confirm":
+      var wasCloud=cloud.on && cloud.ready;
+      try{ localStorage.removeItem(LS_KEY); }catch(e){}
+      var keepCloud=STATE.settings && STATE.settings.cloud;
+      STATE=freshState(); if(keepCloud===false) STATE.settings.cloud=false;
+      clearCache(); ensureHealthTasks(); saveNow(); closeSheet(); TAB="today"; render(); toast("已重設");
+      if(wasCloud) pushWholeState();
+      else if(STATE.settings.cloud!==false){ STATE.settings.cloudReplace=true; saveNow(); }
+      break;
 
     case "apply-sugg":
       var pf=$("#t-points"); if(pf){ pf.value=el.getAttribute("data-n"); pf.setAttribute("data-touched","1"); }
@@ -3160,14 +3326,10 @@ document.addEventListener("click",function(e){
       if(id) saveMemoEdit(id,mtxt,mdue); else addMemo(mtxt,mdue);
       break;
     case "memo-del": deleteMemo(id); break;
-    case "memo-ics": downloadMemoICS(id); break;
 
     case "welcome-start": applyWelcomeNames(); markWelcomed(); closeSheet(); saveNow(); render(); break;
     case "welcome-demo": applyWelcomeNames(); loadDemoData(); break;
     case "demo-load": loadDemoData(); break;
-
-    case "auth-go": doAuth(); break;
-    case "auth-skip": cloud.on=false; if(cloud.timer){clearInterval(cloud.timer);cloud.timer=null;} closeSheet(); render(); toast("已切換為單機模式"); break;
   }
 });
 
@@ -3226,6 +3388,7 @@ function welcomeSheet(){
       '<button class="btn btn--primary btn--block" style="margin-top:16px" data-act="welcome-start">開始使用</button>'
     );
     var bg0=$(".sheet-bg"); if(bg0) bg0.removeAttribute("data-act");
+    var pw0=$(".sheet-panel"); if(pw0) pw0.setAttribute("data-k","welcome");
     return;
   }
   openSheet(
@@ -4670,6 +4833,8 @@ function boot(){
   render();
   if(needWelcome()) welcomeSheet();
   aiInit();
+  dlInit();
+  cloudInit();
   // 跨午夜自動刷新
   setInterval(function(){
     var d=todayStr();
